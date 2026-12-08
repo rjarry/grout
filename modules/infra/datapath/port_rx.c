@@ -245,6 +245,8 @@ rx_burst(struct rte_graph *graph, struct rte_node *node, const rxtx_flags_t flag
 
 	for (unsigned r = 0; r < rx; r++) {
 		m = mbufs[r];
+		rte_prefetch0(rte_pktmbuf_mtod(m, void *));
+
 		d = iface_mbuf_data(m);
 		d->iface = iface;
 		d->vlan_id = 0;
