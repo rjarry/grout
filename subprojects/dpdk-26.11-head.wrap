@@ -5,6 +5,13 @@ depth = 1
 diff_files =
 	dpdk/ring-assert-wraparound-enqueue-stays-within-input.patch,
 	dpdk/ring-suppress-unoptimized-GCC-string-warnings-locall.patch,
+	dpdk/0001-hash-fix-concurrent-reclaim-of-RCU-defer-queue.patch,
+	dpdk/0002-hash-fix-free-slot-cache-access-from-non-EAL-threads.patch,
+	dpdk/0003-hash-do-not-wait-for-readers-when-replacing-data.patch,
+	dpdk/0004-hash-do-not-wait-for-readers-with-the-writer-lock-he.patch,
+	dpdk/0005-hash-fix-double-free-on-delete-with-RCU.patch,
+	dpdk/0006-hash-replace-writer-lock-with-per-bucket-locks.patch,
+	dpdk/0007-hash-inline-16-byte-key-comparison.patch,
 	dpdk/fib-expose-tbl8-usage-statistics.patch
 
 [provide]

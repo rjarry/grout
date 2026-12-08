@@ -1,0 +1,45 @@
+From b6cc490d0a4371f3ff95e23e2e72cb59723e0b12 Mon Sep 17 00:00:00 2001
+From: Robin Jarry <rjarry@redhat.com>
+Date: Wed, 9 Dec 2026 13:40:42 +0100
+Subject: [PATCH dpdk] hash: inline 16-byte key comparison
+
+The key comparison function is called through a function pointer
+table. In the bulk lookup loops, this indirect call clobbers all
+caller-saved registers and forces the compiler to keep the loop state
+on the stack, reloading it at every iteration.
+
+Inline the comparison of 16-byte keys, a common size for address and
+flow keys. Other sizes keep using the table.
+
+Signed-off-by: Robin Jarry <rjarry@redhat.com>
+---
+ lib/hash/rte_cuckoo_hash.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/lib/hash/rte_cuckoo_hash.c b/lib/hash/rte_cuckoo_hash.c
+index 8b5cb5d36ebe..e2fae250271a 100644
+--- a/lib/hash/rte_cuckoo_hash.c
++++ b/lib/hash/rte_cuckoo_hash.c
+@@ -371,10 +371,17 @@ static const rte_hash_cmp_eq_t cmp_jump_table[NUM_KEY_CMP_CASES] = {
+ static inline int
+ rte_hash_cmp_eq(const void *key1, const void *key2, const struct rte_hash *h)
+ {
+-	if (h->cmp_jump_table_idx == KEY_CUSTOM)
++	switch (h->cmp_jump_table_idx) {
++	case KEY_CUSTOM:
+ 		return h->rte_hash_custom_cmp_eq(key1, key2, h->key_len);
+-	else
++	case KEY_16_BYTES:
++		/* Inline the most common size, an indirect call forces the
++		 * lookup loops to spill their state on the stack.
++		 */
++		return rte_hash_k16_cmp_eq(key1, key2, 16);
++	default:
+ 		return cmp_jump_table[h->cmp_jump_table_idx](key1, key2, h->key_len);
++	}
+ }
+ 
+ /*
+-- 
+2.56.1
+

@@ -1,0 +1,574 @@
+From 2409f38f97b195a20f368f9a8eba4b10a11b7a45 Mon Sep 17 00:00:00 2001
+From: Robin Jarry <rjarry@redhat.com>
+Date: Tue, 8 Dec 2026 20:51:54 +0100
+Subject: [PATCH dpdk 6/6] hash: replace writer lock with per-bucket locks
+
+With RTE_HASH_EXTRA_FLAGS_MULTI_WRITER_ADD, all writers serialize on a
+single table lock. Adding writers reduces the total throughput.
+
+Each bucket has an unused flag array. Replace it with a spinlock.
+Writers lock the primary and secondary buckets of the key they modify,
+which also protects the ext buckets linked to them. Cuckoo moves lock
+all buckets of the path. Buckets are locked in address order to avoid
+deadlocks. Since writers may now move or compact keys concurrently,
+increment the table change counter atomically.
+
+Keep the table lock with RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY, where
+readers take it, and with transactional memory support.
+
+With 4 writer lcores adding, looking up and deleting keys in a lock-free
+table, the total throughput goes from 1.1 to 2.3 million iterations per
+second. A single writer is about 5% slower.
+
+Signed-off-by: Robin Jarry <rjarry@redhat.com>
+---
+ app/test/test_hash.c       |  83 +++++++++++++++++
+ lib/hash/rte_cuckoo_hash.c | 181 +++++++++++++++++++++++++++++--------
+ lib/hash/rte_cuckoo_hash.h |   6 +-
+ 3 files changed, 229 insertions(+), 41 deletions(-)
+
+diff --git a/app/test/test_hash.c b/app/test/test_hash.c
+index 3336907e40ba..bb57b9cb71cb 100644
+--- a/app/test/test_hash.c
++++ b/app/test/test_hash.c
+@@ -2574,6 +2574,88 @@ test_hash_multi_writer_non_eal(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++#define CUCKOO_KEYS 48
++#define CUCKOO_DURATION_MS 1000
++
++static struct rte_hash *cuckoo_hash;
++static RTE_ATOMIC(uint32_t) cuckoo_stop;
++
++/*
++ * Add and delete keys in a nearly full table. Keys are often moved to their
++ * alternative bucket, which may also be modified by other writers. Lookups are
++ * not safe with concurrent writers on this table, deleting checks positions.
++ */
++static int
++test_hash_cuckoo_writer(void *arg __rte_unused)
++{
++	uint32_t id = rte_lcore_id();
++	int32_t pos[CUCKOO_KEYS];
++	uint32_t key, i;
++	int32_t ret;
++
++	while (!rte_atomic_load_explicit(&cuckoo_stop, rte_memory_order_relaxed)) {
++		for (i = 0; i < CUCKOO_KEYS; i++) {
++			key = id * CUCKOO_KEYS + i;
++			pos[i] = rte_hash_add_key(cuckoo_hash, &key);
++			if (pos[i] < 0 && pos[i] != -ENOSPC)
++				return 1;
++		}
++		for (i = 0; i < CUCKOO_KEYS; i++) {
++			key = id * CUCKOO_KEYS + i;
++			ret = rte_hash_del_key(cuckoo_hash, &key);
++			if (pos[i] >= 0 && ret != pos[i]) {
++				printf("key %u: delete %d, expected %d\n", key, ret, pos[i]);
++				return 2;
++			}
++		}
++	}
++
++	return 0;
++}
++
++static int
++test_hash_multi_writer_cuckoo(void)
++{
++	struct rte_hash_parameters params = {
++		.name = "test_hash_mw_cuckoo",
++		.key_len = sizeof(uint32_t),
++		/* CRC spreads sequential keys too evenly to fill buckets. */
++		.hash_func = rte_jhash,
++		.socket_id = SOCKET_ID_ANY,
++		.extra_flag = RTE_HASH_EXTRA_FLAGS_MULTI_WRITER_ADD,
++	};
++	unsigned int lcore;
++	int ret = 0;
++
++	if (rte_lcore_count() < 3)
++		return TEST_SKIPPED;
++	/* Fill the table to about 75% with all worker lcores. */
++	params.entries = rte_align32pow2((rte_lcore_count() - 1) * CUCKOO_KEYS * 4 / 3);
++
++	cuckoo_hash = rte_hash_create(&params);
++	if (cuckoo_hash == NULL)
++		return -1;
++	rte_atomic_store_explicit(&cuckoo_stop, 0, rte_memory_order_relaxed);
++
++	rte_eal_mp_remote_launch(test_hash_cuckoo_writer, NULL, SKIP_MAIN);
++	rte_delay_ms(CUCKOO_DURATION_MS);
++	rte_atomic_store_explicit(&cuckoo_stop, 1, rte_memory_order_relaxed);
++
++	RTE_LCORE_FOREACH_WORKER(lcore) {
++		if (rte_eal_wait_lcore(lcore) != 0) {
++			printf("writer %u failed\n", lcore);
++			ret = -1;
++		}
++	}
++	if (ret == 0 && rte_hash_count(cuckoo_hash) != 0) {
++		printf("%d keys left\n", rte_hash_count(cuckoo_hash));
++		ret = -1;
++	}
++	rte_hash_free(cuckoo_hash);
++
++	return ret;
++}
++
+ static void *old_data;
+ 
+ static void
+@@ -3107,6 +3189,7 @@ static struct unit_test_suite hash_test_suite = {
+ 		TEST_CASE(test_hash_rcu_qsbr_dq_reclaim),
+ 		TEST_CASE(test_hash_rcu_qsbr_dq_reclaim_concurrent),
+ 		TEST_CASE(test_hash_multi_writer_non_eal),
++		TEST_CASE(test_hash_multi_writer_cuckoo),
+ 		TEST_CASE(test_hash_rcu_qsbr_replace_auto_free),
+ 		TEST_CASE(test_hash_rcu_qsbr_replace_no_block),
+ 		TEST_CASE(test_hash_rcu_qsbr_sync_no_lock),
+diff --git a/lib/hash/rte_cuckoo_hash.c b/lib/hash/rte_cuckoo_hash.c
+index 69ef2c1920ff..8b5cb5d36ebe 100644
+--- a/lib/hash/rte_cuckoo_hash.c
++++ b/lib/hash/rte_cuckoo_hash.c
+@@ -426,6 +426,7 @@ rte_hash_create(const struct rte_hash_parameters *params)
+ 	unsigned int ext_table_support = 0;
+ 	unsigned int readwrite_concur_support = 0;
+ 	unsigned int writer_takes_lock = 0;
++	unsigned int bkt_lock_support = 0;
+ 	unsigned int no_free_on_del = 0;
+ 	uint32_t *ext_bkt_to_free = NULL;
+ 	RTE_ATOMIC(uint32_t) *tbl_chng_cnt = NULL;
+@@ -502,6 +503,10 @@ rte_hash_create(const struct rte_hash_parameters *params)
+ 		writer_takes_lock = 1;
+ 	}
+ 
++	/* Readers which take the lock and HTM need the table lock. */
++	if (use_local_cache && !readwrite_concur_support && !hw_trans_mem_support)
++		bkt_lock_support = 1;
++
+ 	if (params->extra_flag & RTE_HASH_EXTRA_FLAGS_EXT_TABLE)
+ 		ext_table_support = 1;
+ 
+@@ -709,6 +714,7 @@ rte_hash_create(const struct rte_hash_parameters *params)
+ 	h->readwrite_concur_support = readwrite_concur_support;
+ 	h->ext_table_support = ext_table_support;
+ 	h->writer_takes_lock = writer_takes_lock;
++	h->bkt_lock_support = bkt_lock_support;
+ 	h->no_free_on_del = no_free_on_del;
+ 	h->readwrite_concur_lf_support = readwrite_concur_lf_support;
+ 
+@@ -908,6 +914,87 @@ __hash_rw_reader_unlock(const struct rte_hash *h)
+ 		rte_rwlock_read_unlock(h->readwrite_lock);
+ }
+ 
++/* Max number of buckets locked to move keys along a cuckoo path. */
++#define BKT_LOCK_MAX 8
++
++/*
++ * Lock buckets, unless bkt_lock_support is disabled and the table lock is
++ * taken instead. All writers modifying a key lock its primary and secondary
++ * buckets, which also protects the ext buckets linked to them. Writers which
++ * move keys lock all the buckets of the cuckoo path. Buckets are sorted and
++ * locked in address order to avoid deadlocks.
++ */
++static inline void
++__hash_bkts_lock(const struct rte_hash *h, struct rte_hash_bucket **bkts,
++		unsigned int *n)
++	__rte_no_thread_safety_analysis
++{
++	struct rte_hash_bucket *b;
++	unsigned int i, j, k;
++
++	if (!h->bkt_lock_support) {
++		__hash_rw_writer_lock(h);
++		return;
++	}
++	for (i = 1, k = 1; i < *n; i++) {
++		b = bkts[i];
++		for (j = k; j > 0 && bkts[j - 1] > b; j--)
++			;
++		if (j > 0 && bkts[j - 1] == b)
++			continue;
++		memmove(&bkts[j + 1], &bkts[j], (k - j) * sizeof(*bkts));
++		bkts[j] = b;
++		k++;
++	}
++	*n = k;
++	for (i = 0; i < *n; i++)
++		rte_spinlock_lock(&bkts[i]->lock);
++}
++
++static inline void
++__hash_bkts_unlock(const struct rte_hash *h, struct rte_hash_bucket **bkts,
++		unsigned int n)
++	__rte_no_thread_safety_analysis
++{
++	unsigned int i;
++
++	if (!h->bkt_lock_support) {
++		__hash_rw_writer_unlock(h);
++		return;
++	}
++	for (i = 0; i < n; i++)
++		rte_spinlock_unlock(&bkts[i]->lock);
++}
++
++/* Lock the primary and secondary buckets of a key. */
++static inline void
++__hash_bkt_lock(const struct rte_hash *h, struct rte_hash_bucket *prim_bkt,
++		struct rte_hash_bucket *sec_bkt)
++	__rte_no_thread_safety_analysis
++{
++	if (!h->bkt_lock_support) {
++		__hash_rw_writer_lock(h);
++		return;
++	}
++	rte_spinlock_lock(&RTE_MIN(prim_bkt, sec_bkt)->lock);
++	if (sec_bkt != prim_bkt)
++		rte_spinlock_lock(&RTE_MAX(prim_bkt, sec_bkt)->lock);
++}
++
++static inline void
++__hash_bkt_unlock(const struct rte_hash *h, struct rte_hash_bucket *prim_bkt,
++		struct rte_hash_bucket *sec_bkt)
++	__rte_no_thread_safety_analysis
++{
++	if (!h->bkt_lock_support) {
++		__hash_rw_writer_unlock(h);
++		return;
++	}
++	if (sec_bkt != prim_bkt)
++		rte_spinlock_unlock(&sec_bkt->lock);
++	rte_spinlock_unlock(&prim_bkt->lock);
++}
++
+ RTE_EXPORT_SYMBOL(rte_hash_reset)
+ void
+ rte_hash_reset(struct rte_hash *h)
+@@ -918,6 +1005,10 @@ rte_hash_reset(struct rte_hash *h)
+ 	if (h == NULL)
+ 		return;
+ 
++	if (h->bkt_lock_support) {
++		for (i = 0; i < h->num_buckets; i++)
++			rte_spinlock_lock(&h->buckets[i].lock);
++	}
+ 	__hash_rw_writer_lock(h);
+ 
+ 	if (h->dq) {
+@@ -927,7 +1018,12 @@ rte_hash_reset(struct rte_hash *h)
+ 			HASH_LOG(ERR, "RCU reclaim all resources failed");
+ 	}
+ 
+-	memset(h->buckets, 0, h->num_buckets * sizeof(struct rte_hash_bucket));
++	for (i = 0; i < h->num_buckets; i++) {
++		/* Keep the bucket locks held. */
++		memset(h->buckets[i].sig_current, 0, sizeof(h->buckets[i].sig_current));
++		memset((void *)h->buckets[i].key_idx, 0, sizeof(h->buckets[i].key_idx));
++		h->buckets[i].next = NULL;
++	}
+ 	memset(h->key_store, 0, (size_t)h->key_entry_size * (h->entries + 1));
+ 	*h->tbl_chng_cnt = 0;
+ 
+@@ -964,6 +1060,10 @@ rte_hash_reset(struct rte_hash *h)
+ 			h->local_free_slots[i].len = 0;
+ 	}
+ 	__hash_rw_writer_unlock(h);
++	if (h->bkt_lock_support) {
++		for (i = 0; i < h->num_buckets; i++)
++			rte_spinlock_unlock(&h->buckets[i].lock);
++	}
+ }
+ 
+ /* Threads which have no lcore id do not use a local cache. */
+@@ -1109,13 +1209,13 @@ rte_hash_cuckoo_insert_mw(const struct rte_hash *h,
+ 	struct rte_hash_bucket *cur_bkt;
+ 	int32_t ret;
+ 
+-	__hash_rw_writer_lock(h);
++	__hash_bkt_lock(h, prim_bkt, sec_bkt);
+ 	/* Check if key was inserted after last check but before this
+ 	 * protected region in case of inserting duplicated keys.
+ 	 */
+ 	ret = search_and_update(h, data, key, prim_bkt, sig, new_idx, old_idx);
+ 	if (ret != -1) {
+-		__hash_rw_writer_unlock(h);
++		__hash_bkt_unlock(h, prim_bkt, sec_bkt);
+ 		*ret_val = ret;
+ 		return 1;
+ 	}
+@@ -1123,7 +1223,7 @@ rte_hash_cuckoo_insert_mw(const struct rte_hash *h,
+ 	FOR_EACH_BUCKET(cur_bkt, sec_bkt) {
+ 		ret = search_and_update(h, data, key, cur_bkt, sig, new_idx, old_idx);
+ 		if (ret != -1) {
+-			__hash_rw_writer_unlock(h);
++			__hash_bkt_unlock(h, prim_bkt, sec_bkt);
+ 			*ret_val = ret;
+ 			return 1;
+ 		}
+@@ -1147,7 +1247,7 @@ rte_hash_cuckoo_insert_mw(const struct rte_hash *h,
+ 			break;
+ 		}
+ 	}
+-	__hash_rw_writer_unlock(h);
++	__hash_bkt_unlock(h, prim_bkt, sec_bkt);
+ 
+ 	if (i != RTE_HASH_BUCKET_ENTRIES)
+ 		return 0;
+@@ -1175,13 +1275,22 @@ rte_hash_cuckoo_move_insert_mw(const struct rte_hash *h,
+ 	struct queue_node *prev_node, *curr_node = leaf;
+ 	struct rte_hash_bucket *prev_bkt, *curr_bkt = leaf->bkt;
+ 	uint32_t prev_slot, curr_slot = leaf_slot;
++	struct rte_hash_bucket *bkts[BKT_LOCK_MAX];
++	unsigned int n = 0;
+ 	int32_t ret;
+ 
+-	__hash_rw_writer_lock(h);
++	/* Lock the buckets of the key and of the cuckoo path. */
++	bkts[n++] = alt_bkt;
++	for (prev_node = leaf; prev_node != NULL; prev_node = prev_node->prev) {
++		if (n == RTE_DIM(bkts))
++			return -1;
++		bkts[n++] = prev_node->bkt;
++	}
++	__hash_bkts_lock(h, bkts, &n);
+ 
+ 	/* In case empty slot was gone before entering protected region */
+ 	if (curr_bkt->key_idx[curr_slot] != EMPTY_SLOT) {
+-		__hash_rw_writer_unlock(h);
++		__hash_bkts_unlock(h, bkts, n);
+ 		return -1;
+ 	}
+ 
+@@ -1190,7 +1299,7 @@ rte_hash_cuckoo_move_insert_mw(const struct rte_hash *h,
+ 	 */
+ 	ret = search_and_update(h, data, key, bkt, sig, new_idx, old_idx);
+ 	if (ret != -1) {
+-		__hash_rw_writer_unlock(h);
++		__hash_bkts_unlock(h, bkts, n);
+ 		*ret_val = ret;
+ 		return 1;
+ 	}
+@@ -1198,7 +1307,7 @@ rte_hash_cuckoo_move_insert_mw(const struct rte_hash *h,
+ 	FOR_EACH_BUCKET(cur_bkt, alt_bkt) {
+ 		ret = search_and_update(h, data, key, cur_bkt, sig, new_idx, old_idx);
+ 		if (ret != -1) {
+-			__hash_rw_writer_unlock(h);
++			__hash_bkts_unlock(h, bkts, n);
+ 			*ret_val = ret;
+ 			return 1;
+ 		}
+@@ -1219,7 +1328,7 @@ rte_hash_cuckoo_move_insert_mw(const struct rte_hash *h,
+ 			rte_atomic_store_explicit(&curr_bkt->key_idx[curr_slot],
+ 				EMPTY_SLOT,
+ 				rte_memory_order_release);
+-			__hash_rw_writer_unlock(h);
++			__hash_bkts_unlock(h, bkts, n);
+ 			return -1;
+ 		}
+ 
+@@ -1227,11 +1336,9 @@ rte_hash_cuckoo_move_insert_mw(const struct rte_hash *h,
+ 			/* Inform the previous move. The current move need
+ 			 * not be informed now as the current bucket entry
+ 			 * is present in both primary and secondary.
+-			 * Since there is one writer, load acquires on
+-			 * tbl_chng_cnt are not required.
++			 * Other writers may move other keys.
+ 			 */
+-			rte_atomic_store_explicit(h->tbl_chng_cnt,
+-					 *h->tbl_chng_cnt + 1,
++			rte_atomic_fetch_add_explicit(h->tbl_chng_cnt, 1,
+ 					 rte_memory_order_release);
+ 			/* The store to sig_current should not
+ 			 * move above the store to tbl_chng_cnt.
+@@ -1259,11 +1366,9 @@ rte_hash_cuckoo_move_insert_mw(const struct rte_hash *h,
+ 		/* Inform the previous move. The current move need
+ 		 * not be informed now as the current bucket entry
+ 		 * is present in both primary and secondary.
+-		 * Since there is one writer, load acquires on
+-		 * tbl_chng_cnt are not required.
++		 * Other writers may move other keys.
+ 		 */
+-		rte_atomic_store_explicit(h->tbl_chng_cnt,
+-				 *h->tbl_chng_cnt + 1,
++		rte_atomic_fetch_add_explicit(h->tbl_chng_cnt, 1,
+ 				 rte_memory_order_release);
+ 		/* The store to sig_current should not
+ 		 * move above the store to tbl_chng_cnt.
+@@ -1277,7 +1382,7 @@ rte_hash_cuckoo_move_insert_mw(const struct rte_hash *h,
+ 			 new_idx,
+ 			 rte_memory_order_release);
+ 
+-	__hash_rw_writer_unlock(h);
++	__hash_bkts_unlock(h, bkts, n);
+ 
+ 	return 0;
+ 
+@@ -1402,10 +1507,10 @@ __hash_add_key(const struct rte_hash *h, const void *key,
+ 	rte_prefetch0(sec_bkt);
+ 
+ 	/* Check if key is already inserted in primary location */
+-	__hash_rw_writer_lock(h);
++	__hash_bkt_lock(h, prim_bkt, sec_bkt);
+ 	ret = search_and_update(h, data, key, prim_bkt, short_sig, EMPTY_SLOT, NULL);
+ 	if (ret != -1) {
+-		__hash_rw_writer_unlock(h);
++		__hash_bkt_unlock(h, prim_bkt, sec_bkt);
+ 		return ret;
+ 	}
+ 
+@@ -1413,12 +1518,12 @@ __hash_add_key(const struct rte_hash *h, const void *key,
+ 	FOR_EACH_BUCKET(cur_bkt, sec_bkt) {
+ 		ret = search_and_update(h, data, key, cur_bkt, short_sig, EMPTY_SLOT, NULL);
+ 		if (ret != -1) {
+-			__hash_rw_writer_unlock(h);
++			__hash_bkt_unlock(h, prim_bkt, sec_bkt);
+ 			return ret;
+ 		}
+ 	}
+ 
+-	__hash_rw_writer_unlock(h);
++	__hash_bkt_unlock(h, prim_bkt, sec_bkt);
+ 
+ 	/* Did not find a match, so get a new slot for storing the new key */
+ 	cached_free_slots = get_local_cache(h);
+@@ -1491,7 +1596,7 @@ __hash_add_key(const struct rte_hash *h, const void *key,
+ 	/* Now we need to go through the extendable bucket. Protection is needed
+ 	 * to protect all extendable bucket processes.
+ 	 */
+-	__hash_rw_writer_lock(h);
++	__hash_bkt_lock(h, prim_bkt, sec_bkt);
+ 	/* We check for duplicates again since could be inserted before the lock */
+ 	ret = search_and_update(h, data, key, prim_bkt, short_sig, slot_id, old_idx);
+ 	if (ret != -1) {
+@@ -1523,7 +1628,7 @@ __hash_add_key(const struct rte_hash *h, const void *key,
+ 				rte_atomic_store_explicit(&cur_bkt->key_idx[i],
+ 						 slot_id,
+ 						 rte_memory_order_release);
+-				__hash_rw_writer_unlock(h);
++				__hash_bkt_unlock(h, prim_bkt, sec_bkt);
+ 				return slot_id - 1;
+ 			}
+ 		}
+@@ -1532,14 +1637,14 @@ __hash_add_key(const struct rte_hash *h, const void *key,
+ 	/* Failed to get an empty entry from extendable buckets. Link a new
+ 	 * extendable bucket. We first get a free bucket from ring.
+ 	 */
+-	if (rte_ring_sc_dequeue_elem(h->free_ext_bkts, &ext_bkt_id,
++	if (rte_ring_mc_dequeue_elem(h->free_ext_bkts, &ext_bkt_id,
+ 						sizeof(uint32_t)) != 0 ||
+ 					ext_bkt_id == 0) {
+ 		if (h->dq) {
+ 			if (rte_rcu_qsbr_dq_reclaim(h->dq,
+ 					h->hash_rcu_cfg->max_reclaim_size,
+ 					NULL, NULL, NULL) == 0) {
+-				rte_ring_sc_dequeue_elem(h->free_ext_bkts,
++				rte_ring_mc_dequeue_elem(h->free_ext_bkts,
+ 							 &ext_bkt_id,
+ 							 sizeof(uint32_t));
+ 			}
+@@ -1562,11 +1667,11 @@ __hash_add_key(const struct rte_hash *h, const void *key,
+ 	/* Link the new bucket to sec bucket linked list */
+ 	last = rte_hash_get_last_bkt(sec_bkt);
+ 	last->next = &h->buckets_ext[ext_bkt_id - 1];
+-	__hash_rw_writer_unlock(h);
++	__hash_bkt_unlock(h, prim_bkt, sec_bkt);
+ 	return slot_id - 1;
+ 
+ failure:
+-	__hash_rw_writer_unlock(h);
++	__hash_bkt_unlock(h, prim_bkt, sec_bkt);
+ 	return ret;
+ 
+ }
+@@ -2035,12 +2140,10 @@ __rte_hash_compact_ll(const struct rte_hash *h,
+ 					 last_bkt->key_idx[i],
+ 					 rte_memory_order_release);
+ 			if (h->readwrite_concur_lf_support) {
+-				/* Inform the readers that the table has changed
+-				 * Since there is one writer, load acquire on
+-				 * tbl_chng_cnt is not required.
++				/* Inform the readers that the table has changed.
++				 * Other writers may compact other buckets.
+ 				 */
+-				rte_atomic_store_explicit(h->tbl_chng_cnt,
+-					 *h->tbl_chng_cnt + 1,
++				rte_atomic_fetch_add_explicit(h->tbl_chng_cnt, 1,
+ 					 rte_memory_order_release);
+ 				/* The store to sig_current should
+ 				 * not move above the store to tbl_chng_cnt.
+@@ -2115,8 +2218,9 @@ __rte_hash_del_key_with_hash(const struct rte_hash *h, const void *key,
+ 	prim_bucket_idx = get_prim_bucket_index(h, sig);
+ 	sec_bucket_idx = get_alt_bucket_index(h, prim_bucket_idx, short_sig);
+ 	prim_bkt = &h->buckets[prim_bucket_idx];
++	sec_bkt = &h->buckets[sec_bucket_idx];
+ 
+-	__hash_rw_writer_lock(h);
++	__hash_bkt_lock(h, prim_bkt, sec_bkt);
+ 	/* look for key in primary bucket */
+ 	ret = search_and_remove(h, key, prim_bkt, short_sig, &pos);
+ 	if (ret != -1) {
+@@ -2126,9 +2230,6 @@ __rte_hash_del_key_with_hash(const struct rte_hash *h, const void *key,
+ 		goto return_bkt;
+ 	}
+ 
+-	/* Calculate secondary hash */
+-	sec_bkt = &h->buckets[sec_bucket_idx];
+-
+ 	FOR_EACH_BUCKET(cur_bkt, sec_bkt) {
+ 		ret = search_and_remove(h, key, cur_bkt, short_sig, &pos);
+ 		if (ret != -1) {
+@@ -2139,7 +2240,7 @@ __rte_hash_del_key_with_hash(const struct rte_hash *h, const void *key,
+ 		}
+ 	}
+ 
+-	__hash_rw_writer_unlock(h);
++	__hash_bkt_unlock(h, prim_bkt, sec_bkt);
+ 	return -ENOENT;
+ 
+ /* Search last bucket to see if empty to be recycled */
+@@ -2181,7 +2282,7 @@ __rte_hash_del_key_with_hash(const struct rte_hash *h, const void *key,
+ 	}
+ 
+ return_key:
+-	__hash_rw_writer_unlock(h);
++	__hash_bkt_unlock(h, prim_bkt, sec_bkt);
+ 	/* Using internal RCU QSBR */
+ 	if (h->hash_rcu_cfg) {
+ 		/* Key index where key is stored, adding the first dummy index */
+diff --git a/lib/hash/rte_cuckoo_hash.h b/lib/hash/rte_cuckoo_hash.h
+index 919140ac1c95..45ff3b999a6d 100644
+--- a/lib/hash/rte_cuckoo_hash.h
++++ b/lib/hash/rte_cuckoo_hash.h
+@@ -14,6 +14,7 @@
+ #include <stdalign.h>
+ #include <rte_hash_crc.h>
+ #include <rte_jhash.h>
++#include <rte_spinlock.h>
+ 
+ /**
+  * Number of items per bucket.
+@@ -62,7 +63,8 @@ struct __rte_cache_aligned rte_hash_bucket {
+ 
+ 	RTE_ATOMIC(uint32_t) key_idx[RTE_HASH_BUCKET_ENTRIES];
+ 
+-	uint8_t flag[RTE_HASH_BUCKET_ENTRIES];
++	/** Taken by writers when bkt_lock_support is enabled. */
++	rte_spinlock_t lock;
+ 
+ 	void *next;
+ };
+@@ -107,6 +109,8 @@ struct __rte_cache_aligned rte_hash {
+ 	/**< If read-write concurrency lock free support is enabled */
+ 	uint8_t writer_takes_lock;
+ 	/**< Indicates if the writer threads need to take lock */
++	uint8_t bkt_lock_support;
++	/**< If writers lock the buckets they modify instead of the table. */
+ 	rte_hash_function hash_func;    /**< Function used to calculate hash. */
+ 	uint32_t hash_func_init_val;    /**< Init value used by hash_func. */
+ 	rte_hash_cmp_eq_t rte_hash_custom_cmp_eq;
+-- 
+2.56.1
+
