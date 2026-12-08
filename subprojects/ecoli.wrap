@@ -1,8 +1,8 @@
 [wrap-file]
-source_url = https://github.com/rjarry/libecoli/archive/refs/tags/v0.11.6.tar.gz
-source_filename = libecoli-0.11.6.tar.gz
-source_hash = bd4499f4d9944f357e44ba07f991639475051c044ee87b11cfa6959b8764ac43
-directory = libecoli-0.11.6
+source_url = https://github.com/rjarry/libecoli/archive/refs/tags/v0.11.9.tar.gz
+source_filename = libecoli-0.11.9.tar.gz
+source_hash = ceffc0daf227c3ada4aad2c5a631fa726f696aecbe7251263439216713ac50ec
+directory = libecoli-0.11.9
 
 [provide]
 dependency_names = libecoli
