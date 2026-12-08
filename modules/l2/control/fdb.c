@@ -12,6 +12,7 @@
 
 #include <rte_common.h>
 #include <rte_hash.h>
+#include <rte_hash_crc.h>
 
 LOG_TYPE("fdb");
 
@@ -19,11 +20,35 @@ struct fdb_key {
 	uint16_t bridge_id;
 	uint16_t vlan_id;
 	struct rte_ether_addr mac;
-};
+	uint8_t __padding[6];
+} __rte_aligned(16);
+
+static_assert(sizeof(struct fdb_key) == 2 * sizeof(uint64_t));
+
+// rte_hash_crc() handles any length and alignment. Keys are always 16 bytes
+// and at least 8 bytes aligned (including the internal key store copies).
+// Datapath functions call it inline with a zero init_val (the table default)
+// and use the *_with_hash rte_hash variants.
+static __rte_always_inline uint32_t
+fdb_key_hash(const void *key, uint32_t /*key_len*/, uint32_t init_val) {
+	const uint64_t *k = key;
+	return rte_hash_crc_8byte(k[1], rte_hash_crc_8byte(k[0], init_val));
+}
 
 static unsigned fdb_max_entries;
 static struct rte_hash *fdb_hash;
 static struct rte_mempool *fdb_pool;
+
+static inline struct fdb_key
+fdb_key(const uint16_t bridge_id, const uint16_t vlan_id, const struct rte_ether_addr *mac) {
+	struct fdb_key key = {
+		.bridge_id = bridge_id,
+		.vlan_id = vlan_id,
+		.mac = *mac,
+		.__padding = {0},
+	};
+	return key;
+}
 
 static void fdb_free_entry(void *pool, void *fdb) {
 	event_push(GR_EVENT_FDB_DEL, fdb);
@@ -38,6 +63,7 @@ static int fdb_reconfig(unsigned max_entries) {
 		.name = name,
 		.socket_id = SOCKET_ID_ANY,
 		.key_len = sizeof(struct fdb_key),
+		.hash_func = fdb_key_hash,
 		.entries = max_entries,
 		.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF
 			| RTE_HASH_EXTRA_FLAGS_MULTI_WRITER_ADD,
@@ -94,10 +120,11 @@ static int fdb_reconfig(unsigned max_entries) {
 
 const struct fdb_entry *
 fdb_lookup(uint16_t bridge_id, const struct rte_ether_addr *mac, uint16_t vlan_id) {
-	const struct fdb_key key = {bridge_id, vlan_id, *mac};
+	const struct fdb_key key = fdb_key(bridge_id, vlan_id, mac);
+	const hash_sig_t sig = fdb_key_hash(&key, sizeof(key), 0);
 	const struct fdb_entry *fdb;
 
-	if (rte_hash_lookup_data(fdb_hash, &key, (void **)&fdb) < 0)
+	if (rte_hash_lookup_with_hash_data(fdb_hash, &key, sig, (void **)&fdb) < 0)
 		return errno_set_null(ENOENT);
 
 	return fdb;
@@ -111,11 +138,12 @@ void fdb_learn(
 	uint16_t vlan_id,
 	const struct l3_addr *vtep
 ) {
-	const struct fdb_key key = {bridge_id, vlan_id, *mac};
+	const struct fdb_key key = fdb_key(bridge_id, vlan_id, mac);
+	const hash_sig_t sig = fdb_key_hash(&key, sizeof(key), 0);
 	gr_clock_ns_t now = clock_ns();
 	struct fdb_entry *fdb;
 
-	if (rte_hash_lookup_data(fdb_hash, &key, (void **)&fdb) < 0) {
+	if (rte_hash_lookup_with_hash_data(fdb_hash, &key, sig, (void **)&fdb) < 0) {
 		if (rte_mempool_get(fdb_pool, (void **)&fdb) < 0)
 			return; // pool exhausted
 
@@ -128,7 +156,7 @@ void fdb_learn(
 		fdb->vtep = *vtep;
 		fdb->last_seen = now;
 
-		if (rte_hash_add_key_data(fdb_hash, &key, fdb) < 0) {
+		if (rte_hash_add_key_with_hash_data(fdb_hash, &key, sig, fdb) < 0) {
 			// no space left in hash
 			rte_mempool_put(fdb_pool, fdb);
 			return;
@@ -166,7 +194,7 @@ void fdb_purge_iface(uint16_t iface_id) {
 }
 
 int fdb_add_local(uint16_t bridge_id, const struct rte_ether_addr *mac) {
-	const struct fdb_key key = {bridge_id, 0, *mac};
+	const struct fdb_key key = fdb_key(bridge_id, 0, mac);
 	struct fdb_entry *fdb;
 	int ret;
 
@@ -196,7 +224,7 @@ int fdb_add_local(uint16_t bridge_id, const struct rte_ether_addr *mac) {
 }
 
 int fdb_del_local(uint16_t bridge_id, const struct rte_ether_addr *mac) {
-	const struct fdb_key key = {bridge_id, 0, *mac};
+	const struct fdb_key key = fdb_key(bridge_id, 0, mac);
 	struct fdb_entry *fdb;
 
 	if (rte_hash_lookup_data(fdb_hash, &key, (void **)&fdb) < 0)
@@ -230,7 +258,7 @@ static struct api_out fdb_add(const void *request, struct api_ctx *) {
 	if (iface->type != GR_IFACE_TYPE_BRIDGE)
 		return api_out(EMEDIUMTYPE, 0, NULL);
 
-	const struct fdb_key key = {iface->id, req->fdb.vlan_id, req->fdb.mac};
+	const struct fdb_key key = fdb_key(iface->id, req->fdb.vlan_id, &req->fdb.mac);
 
 	if (rte_hash_lookup_data(fdb_hash, &key, (void **)&e) < 0) {
 		if ((ret = rte_mempool_get(fdb_pool, (void **)&e)) < 0)
@@ -266,7 +294,7 @@ static struct api_out fdb_add(const void *request, struct api_ctx *) {
 
 static struct api_out fdb_del(const void *request, struct api_ctx *) {
 	const struct gr_fdb_del_req *req = request;
-	const struct fdb_key key = {req->bridge_id, req->vlan_id, req->mac};
+	const struct fdb_key key = fdb_key(req->bridge_id, req->vlan_id, &req->mac);
 	const struct fdb_entry *fdb;
 	int ret;
 
