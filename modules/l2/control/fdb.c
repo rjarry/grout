@@ -40,8 +40,7 @@ static int fdb_reconfig(unsigned max_entries) {
 		.key_len = sizeof(struct fdb_key),
 		.entries = max_entries,
 		.extra_flag = RTE_HASH_EXTRA_FLAGS_RW_CONCURRENCY_LF
-			| RTE_HASH_EXTRA_FLAGS_MULTI_WRITER_ADD
-			| RTE_HASH_EXTRA_FLAGS_TRANS_MEM_SUPPORT,
+			| RTE_HASH_EXTRA_FLAGS_MULTI_WRITER_ADD,
 	};
 
 	struct rte_hash *h = rte_hash_create(&params);
