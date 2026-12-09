@@ -60,6 +60,8 @@ struct fdb_memo {
 	uint16_t bridge_id;
 	uint16_t iface_id;
 	bool valid;
+	uint32_t hits;
+	uint32_t misses;
 };
 
 // The MAC is 48 bits and the VLAN 16, so the tag is injective: comparing tags
@@ -86,9 +88,12 @@ static inline const struct fdb_memo *fdb_resolve_dst(
 	uint64_t tag = fdb_memo_tag(mac, vlan_id);
 	const struct fdb_entry *fdb;
 
-	if (likely(m->valid && m->bridge_id == bridge_id && m->tag == tag))
+	if (likely(m->valid && m->bridge_id == bridge_id && m->tag == tag)) {
+		m->hits++;
 		return m;
+	}
 
+	m->misses++;
 	fdb = fdb_lookup(bridge_id, mac, vlan_id);
 	if (fdb == NULL)
 		return NULL;
@@ -117,9 +122,12 @@ static inline void fdb_learn_src(
 	uint64_t tag = fdb_memo_tag(mac, vlan_id);
 
 	if (likely(m->valid && m->bridge_id == bridge_id && m->tag == tag && m->iface_id == iface_id
-		   && l3_addr_eq(&m->vtep, vtep)))
+		   && l3_addr_eq(&m->vtep, vtep))) {
+		m->hits++;
 		return;
+	}
 
+	m->misses++;
 	fdb_learn(bridge_id, iface_id, mac, vlan_id, vtep);
 
 	m->tag = tag;
