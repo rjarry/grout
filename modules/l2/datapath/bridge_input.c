@@ -34,7 +34,9 @@ static uint16_t bridge_input_process(
 ) {
 	const struct iface *bridge, *iface;
 	const struct iface_info_bridge *br;
-	const struct fdb_entry *fdb;
+	// One memo per FDB lookup, both valid for the duration of the burst.
+	struct fdb_memo dst_memo = {0};
+	struct fdb_memo src_memo = {0};
 	struct iface_mbuf_data *d;
 	struct rte_ether_hdr *eth;
 	struct rte_mbuf *m;
@@ -44,7 +46,6 @@ static uint16_t bridge_input_process(
 		m = objs[i];
 		d = iface_mbuf_data(m);
 		eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
-		fdb = NULL;
 
 		if (gr_mbuf_is_traced(m)) {
 			struct bridge_input_trace *t = gr_mbuf_trace_add(m, node, sizeof(*t));
@@ -69,31 +70,38 @@ static uint16_t bridge_input_process(
 				vtep = d->vtep;
 			}
 			if (learn)
-				fdb_learn(
-					bridge->id, d->iface->id, &eth->src_addr, d->vlan_id, &vtep
+				fdb_learn_src(
+					&src_memo,
+					bridge->id,
+					d->iface->id,
+					&eth->src_addr,
+					d->vlan_id,
+					&vtep
 				);
 		}
 
 		if (rte_is_unicast_ether_addr(&eth->dst_addr)) {
-			fdb = fdb_lookup(bridge->id, &eth->dst_addr, d->vlan_id);
-			if (fdb == NULL) {
+			const struct fdb_memo *dst = fdb_resolve_dst(
+				&dst_memo, bridge->id, &eth->dst_addr, d->vlan_id
+			);
+			if (dst == NULL) {
 				// Unknown unicast
 				edge = FLOOD;
 				goto next;
 			}
-			if (fdb->iface_id == d->iface->id) {
+			if (dst->iface_id == d->iface->id) {
 				// Don't forward back to source interface
 				edge = HAIRPIN;
 				goto next;
 			}
-			iface = iface_from_id(fdb->iface_id);
+			iface = iface_from_id(dst->iface_id);
 			if (iface == NULL) {
 				edge = OUT_IFACE_INVAL;
 				goto next;
 			}
 			// Direct output to learned interface
 			d->iface = iface;
-			d->vtep = fdb->vtep;
+			d->vtep = dst->vtep;
 
 			if (iface->type == GR_IFACE_TYPE_BRIDGE) {
 				edge = INPUT;

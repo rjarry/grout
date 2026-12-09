@@ -41,6 +41,92 @@ void fdb_learn(
 	const struct l3_addr *vtep
 );
 
+// One entry memo of a bridge FDB lookup, valid for a single burst.
+//
+// A burst almost always carries one (source MAC, destination MAC, VLAN) and
+// each of the two lookups is an rte_hash_lookup_data(): CRC, two bucket probes,
+// the lock-free reader protocol and a pointer chase into the mempool, ~60
+// cycles each. Keep one memo per lookup in the node's stack frame and remember
+// both answers for the rest of the burst.
+//
+// Nothing outlives the node invocation, so there is no generation tag and
+// nothing to invalidate: a control plane change takes effect at the next burst,
+// microseconds later. The memo stores iface_id/vtep copies, never pointers, so
+// a concurrent delete cannot leave a dangling pointer behind: iface_from_id()
+// fails and the packet is dropped on the *_INVAL edges.
+struct fdb_memo {
+	uint64_t tag; // (mac48 << 16) | vlan_id
+	struct l3_addr vtep;
+	uint16_t bridge_id;
+	uint16_t iface_id;
+	bool valid;
+};
+
+// The MAC is 48 bits and the VLAN 16, so the tag is injective: comparing tags
+// compares (mac, vlan) in one instruction.
+static inline uint64_t fdb_memo_tag(const struct rte_ether_addr *mac, uint16_t vlan_id) {
+	uint64_t tag = 0;
+	memcpy(&tag, mac->addr_bytes, RTE_ETHER_ADDR_LEN); // the upper two stay zero
+	return (tag << 16) | vlan_id;
+}
+
+// Resolve the output interface for a destination MAC: the memo itself when the
+// burst already resolved this MAC, fdb_lookup() otherwise. Returns NULL for
+// unknown unicast, which is not memoized: it is rare on a steady flow and the
+// next burst re-resolves it, keeping the packet on the correct edge once the
+// flood reply has been learned.
+static inline const struct fdb_memo *fdb_resolve_dst(
+	struct fdb_memo *m,
+	uint16_t bridge_id,
+	const struct rte_ether_addr *mac,
+	uint16_t vlan_id
+) {
+	uint64_t tag = fdb_memo_tag(mac, vlan_id);
+	const struct fdb_entry *fdb;
+
+	if (likely(m->valid && m->bridge_id == bridge_id && m->tag == tag))
+		return m;
+
+	fdb = fdb_lookup(bridge_id, mac, vlan_id);
+	if (fdb == NULL)
+		return NULL;
+
+	m->tag = tag;
+	m->bridge_id = bridge_id;
+	m->iface_id = fdb->iface_id;
+	m->vtep = fdb->vtep;
+	m->valid = true;
+
+	return m;
+}
+
+// Learn or refresh a source MAC, memoized for one burst. The memo keys on the
+// input interface and the VTEP as well, so a MAC move or a VTEP change is a miss
+// and is never masked. Skipping fdb_learn() only delays the last_seen refresh,
+// which happens at most once per second anyway, by less than one burst.
+static inline void fdb_learn_src(
+	struct fdb_memo *m,
+	uint16_t bridge_id,
+	uint16_t iface_id,
+	const struct rte_ether_addr *mac,
+	uint16_t vlan_id,
+	const struct l3_addr *vtep
+) {
+	uint64_t tag = fdb_memo_tag(mac, vlan_id);
+
+	if (likely(m->valid && m->bridge_id == bridge_id && m->tag == tag && m->iface_id == iface_id
+		   && l3_addr_eq(&m->vtep, vtep)))
+		return;
+
+	fdb_learn(bridge_id, iface_id, mac, vlan_id, vtep);
+
+	m->tag = tag;
+	m->bridge_id = bridge_id;
+	m->iface_id = iface_id;
+	m->vtep = *vtep;
+	m->valid = true;
+}
+
 // Delete all FDB entries referencing the provided interface.
 void fdb_purge_iface(uint16_t iface_id);
 
