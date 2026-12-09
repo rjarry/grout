@@ -65,9 +65,11 @@ struct fdb_memo {
 // The MAC is 48 bits and the VLAN 16, so the tag is injective: comparing tags
 // compares (mac, vlan) in one instruction.
 static inline uint64_t fdb_memo_tag(const struct rte_ether_addr *mac, uint16_t vlan_id) {
-	uint64_t tag = 0;
-	memcpy(&tag, mac->addr_bytes, RTE_ETHER_ADDR_LEN); // the upper two stay zero
-	return (tag << 16) | vlan_id;
+	uint32_t lo;
+	uint16_t hi;
+	memcpy(&lo, &mac->addr_bytes[0], sizeof(lo));
+	memcpy(&hi, &mac->addr_bytes[4], sizeof(hi));
+	return ((uint64_t)hi << 48) | ((uint64_t)lo << 16) | vlan_id;
 }
 
 // Resolve the output interface for a destination MAC: the memo itself when the
