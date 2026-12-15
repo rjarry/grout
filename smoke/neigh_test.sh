@@ -75,7 +75,7 @@ no_neigh 10.9.9.9
 # A nexthop that takes over the neighbor keeps its MAC address...
 mark_events
 grcli nexthop add l3 iface p0 address 172.16.0.2 id 42
-wait_event "nh new: type=L3 id=42 iface=p0 .*addr=172.16.0.2 "
+wait_event "nh new: type=L3 id=42 iface=p0 .*addr=172.16.0.2( |$)"
 neigh_is 172.16.0.2 ".mac == \"$mac\""
 grcli route add 10.1.0.0/16 via id 42
 grcli neigh add 172.16.0.2 mac $mac iface p1 && fail "moved the neighbor of a nexthop"
@@ -128,6 +128,25 @@ neigh_is 172.16.0.3 '.iface == "p0"'
 grcli neigh flush static iface p0
 no_neigh 172.16.0.3
 neigh_is 172.16.1.3 '.iface == "p1"'
+
+# A solicitation without source link-layer address option is answered to all
+# nodes. It does not create a neighbor since its MAC address is unknown.
+grcli stats reset
+ip netns exec n0 python3 -c "
+from scapy.layers.inet6 import IPv6, ICMPv6ND_NS
+from scapy.layers.l2 import Ether
+from scapy.sendrecv import sendp
+
+ns = IPv6(src='fd00:1::5', dst='fd00:1::1', hlim=255) / ICMPv6ND_NS(tgt='fd00:1::1')
+sendp(Ether(dst='$(grcli -j interface show name p0 | jq -r .mac)') / ns, iface='x-p0', verbose=0)
+"
+attempts=0
+while ! grcli -j stats show software brief pattern ndp_na_output | jq -e '.ndp_na_output > 0'; do
+	[ "$attempts" -lt 10 ] || fail "solicitation without source link-layer address not answered"
+	sleep 0.2
+	attempts=$((attempts + 1))
+done
+no_neigh fd00:1::5
 
 # Neighbors do not follow their interface into another VRF.
 port_add p2

@@ -132,7 +132,6 @@ static void nh6_resolve_cb(void *obj, uintptr_t, const struct control_queue_drai
 				&(struct gr_nexthop_info_l3) {
 					.af = GR_AF_IP6,
 					.ipv6 = *dst,
-					.flags = GR_NH_F_NEIGH,
 				}
 			);
 			if (remote == NULL) {
@@ -307,11 +306,12 @@ void ndp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 			|| nexthop_info_l3(nh)->snoop_only))))
 		goto free;
 
-	if (nh == NULL) {
+	if (nh == NULL && lladdr_found == ICMP6_OPT_FOUND) {
 		// We don't have an entry for the probe sender address yet.
 		//
 		// Create one now. If the sender has requested our mac address, they
 		// will certainly contact us soon and it will save us an NDP solicitation.
+		// Without its link-layer address, the reply is sent to all nodes.
 		nh = nexthop_new(
 			&(struct gr_nexthop_base) {
 				.type = GR_NH_T_L3,
@@ -322,8 +322,6 @@ void ndp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 			&(struct gr_nexthop_info_l3) {
 				.af = GR_AF_IP6,
 				.ipv6 = *remote,
-				.mac = mac,
-				.flags = GR_NH_F_NEIGH,
 			}
 		);
 		if (nh == NULL) {
@@ -332,6 +330,7 @@ void ndp_probe_input_cb(void *obj, uintptr_t, const struct control_queue_drain *
 			);
 			goto free;
 		}
+		nexthop_l3_neigh_set(nh, &mac, GR_NEIGH_F_LEARN);
 		nexthop_info_l3(nh)->snoop_only = snoop_only;
 
 		// Snoop-only neighbors belong in the neighbor cache, not the FIB.
