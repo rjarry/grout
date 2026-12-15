@@ -13,6 +13,7 @@ diff_files =
 	dpdk/hash-fix-double-free-on-delete-with-RCU.patch,
 	dpdk/graph-enqueue-runs-of-objects-in-bulk-to-next-nodes.patch,
 	dpdk/graph-add-deferred-enqueue-API-for-batch-processing.patch,
+	dpdk/graph-fix-node-xstat-offset-computation.patch,
 	dpdk/fib-expose-tbl8-usage-statistics.patch
 
 [provide]

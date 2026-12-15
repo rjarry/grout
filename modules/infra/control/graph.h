@@ -22,12 +22,16 @@
 #define rte_node_next_stream_put rte_node_next_stream_put_real
 #define rte_node_deferred_enqueue rte_node_deferred_enqueue_real
 #define rte_node_deferred_flush rte_node_deferred_flush_real
+#define rte_node_xstat_increment rte_node_xstat_increment_real
 #include <rte_graph_worker.h>
 #undef rte_node_enqueue_x1
 #undef rte_node_next_stream_get
 #undef rte_node_next_stream_put
 #undef rte_node_deferred_enqueue
 #undef rte_node_deferred_flush
+#undef rte_node_xstat_increment
+
+static inline void rte_node_xstat_increment(struct rte_node *, uint16_t, uint64_t) { }
 
 static inline void
 rte_node_enqueue_x1(struct rte_graph *, struct rte_node *, rte_edge_t next, void *) {
