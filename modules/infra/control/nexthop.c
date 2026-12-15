@@ -90,7 +90,7 @@ static struct id_pool *create_idpool(const struct gr_nexthop_config *c) {
 	return pid;
 }
 
-static void nexthop_id_put(struct nexthop *nh) {
+void nexthop_id_put(struct nexthop *nh) {
 	if (nh->nh_id == 0)
 		return;
 
@@ -515,6 +515,18 @@ static bool iface_nexthops_have_routes(uint16_t iface_id) {
 
 static void nexthop_iface_cleanup(uint32_t /*ev_type*/, const void *data) {
 	const struct iface *iface = data;
+	struct nexthop *nh;
+	uint32_t iter = 0;
+
+	// Static and extern neighbors do not outlive their interface.
+	while ((nh = nexthop_l3_next(&iter)) != NULL) {
+		if (nh->iface_id != iface->id)
+			continue;
+		if (nexthop_is_iface_addr(nh))
+			continue;
+		nexthop_l3_neigh_withdraw(nh);
+		nexthop_info_l3(nh)->neigh_flags = 0;
+	}
 
 	if (iface_nexthops_have_routes(iface->id))
 		nexthop_routes_cleanup_iface(iface->id, !gr_config.skip_route_events_on_iface_down);
@@ -525,6 +537,9 @@ void nexthop_destroy(struct nexthop *nh) {
 	const struct nexthop_type_ops *ops;
 
 	gr_assert(nh->ref_count == 0);
+
+	if (nexthop_l3_neigh_keep(nh))
+		return;
 
 	gr_nh_type_t t;
 	nexthop_type_ops_foreach (t, ops) {
