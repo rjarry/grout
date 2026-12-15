@@ -39,17 +39,17 @@ static uint16_t vxlan_output_process(
 	void **objs,
 	uint16_t nb_objs
 ) {
+	void **ip_output = rte_node_next_stream_get(graph, node, IP_OUTPUT, nb_objs);
+	void **ip6_output = rte_node_next_stream_get(graph, node, IP6_OUTPUT, nb_objs);
+	uint16_t n_ip_output = 0, n_ip6_output = 0;
 	const struct iface_info_vxlan *vxlan;
 	struct vxlan_template_ipv4 *vh4;
 	struct vxlan_template_ipv6 *vh6;
-	struct rte_node_deferred def;
 	struct iface_mbuf_data *d;
 	const struct nexthop *nh;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
 	uint16_t len;
-
-	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -134,9 +134,15 @@ static uint16_t vxlan_output_process(
 		}
 		l3_mbuf_data(m)->nh = nh;
 next:
-		rte_node_deferred_enqueue(graph, node, &def, edge, i);
+		if (edge == IP_OUTPUT)
+			ip_output[n_ip_output++] = m;
+		else if (edge == IP6_OUTPUT)
+			ip6_output[n_ip6_output++] = m;
+		else
+			rte_node_enqueue_x1(graph, node, edge, m);
 	}
-	rte_node_deferred_flush(graph, node, &def);
+	rte_node_next_stream_put(graph, node, IP_OUTPUT, n_ip_output);
+	rte_node_next_stream_put(graph, node, IP6_OUTPUT, n_ip6_output);
 
 	return nb_objs;
 }

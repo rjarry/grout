@@ -17,11 +17,35 @@
 
 // The functions are defined as static inline in the original code, so they cannot be wrapped
 // directly using CMocka's function wrapping mechanism. Rename them before including.
+#define rte_node_enqueue_x1 rte_node_enqueue_x1_real
+#define rte_node_next_stream_get rte_node_next_stream_get_real
+#define rte_node_next_stream_put rte_node_next_stream_put_real
 #define rte_node_deferred_enqueue rte_node_deferred_enqueue_real
 #define rte_node_deferred_flush rte_node_deferred_flush_real
 #include <rte_graph_worker.h>
+#undef rte_node_enqueue_x1
+#undef rte_node_next_stream_get
+#undef rte_node_next_stream_put
 #undef rte_node_deferred_enqueue
 #undef rte_node_deferred_flush
+
+static inline void
+rte_node_enqueue_x1(struct rte_graph *, struct rte_node *, rte_edge_t next, void *) {
+	check_expected_uint(next);
+}
+
+static inline void **
+rte_node_next_stream_get(struct rte_graph *, struct rte_node *, rte_edge_t, uint16_t nb_objs) {
+	static void *objs[RTE_GRAPH_BURST_SIZE];
+	assert_true(nb_objs <= RTE_GRAPH_BURST_SIZE);
+	return objs;
+}
+
+static inline void
+rte_node_next_stream_put(struct rte_graph *, struct rte_node *, rte_edge_t next, uint16_t idx) {
+	for (uint16_t i = 0; i < idx; i++)
+		check_expected_uint(next);
+}
 
 static inline void rte_node_deferred_enqueue(
 	struct rte_graph *,

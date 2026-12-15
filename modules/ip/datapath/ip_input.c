@@ -45,9 +45,11 @@ void ip_input_register_nexthop_type(gr_nh_type_t type, const char *next_node) {
 
 static uint16_t
 ip_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+	void **forward = rte_node_next_stream_get(graph, node, FORWARD, nb_objs);
+	void **local = rte_node_next_stream_get(graph, node, LOCAL, nb_objs);
+	uint16_t n_forward = 0, n_local = 0;
 	const struct nexthop_info_l3 *l3;
 	struct eth_input_mbuf_data *e;
-	struct rte_node_deferred def;
 	const struct iface *iface;
 	const struct nexthop *nh;
 	struct rte_ipv4_hdr *ip;
@@ -55,8 +57,6 @@ ip_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, ui
 	eth_domain_t domain;
 	rte_edge_t edge;
 	uint16_t i;
-
-	rte_node_deferred_init(&def);
 
 	for (i = 0; i < nb_objs; i++) {
 		mbuf = objs[i];
@@ -192,9 +192,15 @@ next:
 			struct rte_ipv4_hdr *t = gr_mbuf_trace_add(mbuf, node, sizeof(*t));
 			*t = *ip;
 		}
-		rte_node_deferred_enqueue(graph, node, &def, edge, i);
+		if (likely(edge == FORWARD))
+			forward[n_forward++] = mbuf;
+		else if (edge == LOCAL)
+			local[n_local++] = mbuf;
+		else
+			rte_node_enqueue_x1(graph, node, edge, mbuf);
 	}
-	rte_node_deferred_flush(graph, node, &def);
+	rte_node_next_stream_put(graph, node, FORWARD, n_forward);
+	rte_node_next_stream_put(graph, node, LOCAL, n_local);
 
 	return nb_objs;
 }
@@ -310,7 +316,7 @@ static void ip_input_invalid_mbuf_len(void **) {
 
 	fake_mbuf.ipv4_hdr.hdr_checksum = rte_ipv4_cksum(&fake_mbuf.ipv4_hdr);
 	fake_mbuf.mbuf.data_len = sizeof(struct rte_ipv4_hdr) / 2;
-	expect_uint_value(rte_node_deferred_enqueue, next, BAD_LENGTH);
+	expect_uint_value(rte_node_enqueue_x1, next, BAD_LENGTH);
 	ip_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -321,7 +327,7 @@ static void ip_input_invalid_cksum(void **) {
 	ipv4_init_default_mbuf(&fake_mbuf);
 
 	fake_mbuf.ipv4_hdr.hdr_checksum = 0x666;
-	expect_uint_value(rte_node_deferred_enqueue, next, BAD_CHECKSUM);
+	expect_uint_value(rte_node_enqueue_x1, next, BAD_CHECKSUM);
 	ip_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -333,7 +339,7 @@ static void ip_input_invalid_version(void **) {
 
 	fake_mbuf.ipv4_hdr.version = 5;
 	fake_mbuf.ipv4_hdr.hdr_checksum = rte_ipv4_cksum(&fake_mbuf.ipv4_hdr);
-	expect_uint_value(rte_node_deferred_enqueue, next, BAD_VERSION);
+	expect_uint_value(rte_node_enqueue_x1, next, BAD_VERSION);
 	ip_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -347,7 +353,7 @@ static void ip_input_invalid_ihl(void **) {
 	fake_mbuf.ipv4_hdr.hdr_checksum = rte_raw_cksum(
 		&fake_mbuf.ipv4_hdr, sizeof(struct rte_ipv4_hdr)
 	);
-	expect_uint_value(rte_node_deferred_enqueue, next, BAD_CHECKSUM);
+	expect_uint_value(rte_node_enqueue_x1, next, BAD_CHECKSUM);
 	ip_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -359,7 +365,7 @@ static void ip_input_invalid_total_length(void **) {
 
 	fake_mbuf.ipv4_hdr.total_length = rte_cpu_to_be_16(sizeof(struct rte_ipv4_hdr) / 2);
 	fake_mbuf.ipv4_hdr.hdr_checksum = rte_ipv4_cksum(&fake_mbuf.ipv4_hdr);
-	expect_uint_value(rte_node_deferred_enqueue, next, BAD_LENGTH);
+	expect_uint_value(rte_node_enqueue_x1, next, BAD_LENGTH);
 	ip_input_process(NULL, NULL, &obj, 1);
 }
 
@@ -381,7 +387,7 @@ static void ip_input_conntrack_dnat(void **) {
 	will_return(gr_conn_parse_key, true);
 	will_return(gr_conn_lookup, &conn);
 
-	expect_uint_value(rte_node_deferred_enqueue, next, DNAT44_DYNAMIC);
+	expect_uint_value(rte_node_enqueue_x1, next, DNAT44_DYNAMIC);
 	ip_input_process(NULL, NULL, &obj, 1);
 }
 

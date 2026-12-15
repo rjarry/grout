@@ -33,17 +33,19 @@ void gr_eth_input_add_type(rte_be16_t eth_type, const char *next_node) {
 
 static uint16_t
 eth_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+	const rte_edge_t ip4_edge = l2l3_edges[RTE_BE16(RTE_ETHER_TYPE_IPV4)];
+	const rte_edge_t ip6_edge = l2l3_edges[RTE_BE16(RTE_ETHER_TYPE_IPV6)];
+	void **ip4 = rte_node_next_stream_get(graph, node, ip4_edge, nb_objs);
+	void **ip6 = rte_node_next_stream_get(graph, node, ip6_edge, nb_objs);
+	uint16_t n_ip4 = 0, n_ip6 = 0;
 	struct rte_ether_addr iface_mac;
 	struct eth_input_mbuf_data *d;
-	struct rte_node_deferred def;
 	struct rte_ether_hdr *eth;
 	uint16_t last_iface_id;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
 
 	last_iface_id = GR_IFACE_ID_UNDEF;
-
-	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -84,9 +86,15 @@ eth_input_process(struct rte_graph *graph, struct rte_node *node, void **objs, u
 			edge = l2l3_edges[eth->ether_type];
 		}
 next:
-		rte_node_deferred_enqueue(graph, node, &def, edge, i);
+		if (edge == ip4_edge)
+			ip4[n_ip4++] = m;
+		else if (edge == ip6_edge)
+			ip6[n_ip6++] = m;
+		else
+			rte_node_enqueue_x1(graph, node, edge, m);
 	}
-	rte_node_deferred_flush(graph, node, &def);
+	rte_node_next_stream_put(graph, node, ip4_edge, n_ip4);
+	rte_node_next_stream_put(graph, node, ip6_edge, n_ip6);
 
 	return nb_objs;
 }

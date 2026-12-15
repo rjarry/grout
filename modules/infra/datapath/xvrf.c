@@ -26,14 +26,14 @@ static int trace_vrf_format(char *buf, size_t len, const void *data, size_t /*da
 
 static uint16_t
 xvrf_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16_t nb_objs) {
+	void **ip_input = rte_node_next_stream_get(graph, node, IP_INPUT, nb_objs);
+	void **ip6_input = rte_node_next_stream_get(graph, node, IP6_INPUT, nb_objs);
+	uint16_t n_ip_input = 0, n_ip6_input = 0;
 	struct eth_input_mbuf_data *eth_data;
-	struct rte_node_deferred def;
 	struct rte_mbuf *m;
 	rte_edge_t edge;
 
 	IFACE_STATS_VARS(rx, self);
-
-	rte_node_deferred_init(&def);
 
 	for (uint16_t i = 0; i < nb_objs; i++) {
 		m = objs[i];
@@ -56,9 +56,13 @@ xvrf_process(struct rte_graph *graph, struct rte_node *node, void **objs, uint16
 			t->vrf_id = eth_data->iface->vrf_id;
 		}
 
-		rte_node_deferred_enqueue(graph, node, &def, edge, i);
+		if (edge == IP_INPUT)
+			ip_input[n_ip_input++] = m;
+		else
+			ip6_input[n_ip6_input++] = m;
 	}
-	rte_node_deferred_flush(graph, node, &def);
+	rte_node_next_stream_put(graph, node, IP_INPUT, n_ip_input);
+	rte_node_next_stream_put(graph, node, IP6_INPUT, n_ip6_input);
 
 	IFACE_STATS_FLUSH(rx, self);
 
