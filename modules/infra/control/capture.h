@@ -66,13 +66,17 @@ void capture_process(const struct iface *, const gr_capture_dir_t, struct rte_mb
 // Returns true on success (slot position in *pos), false if the ring is full.
 static inline bool
 capture_ring_reserve(struct gr_capture_ring *r, uint32_t slot_count, uint32_t *pos) {
+	uint32_t tail = atomic_load_explicit(&r->cons_cache, memory_order_acquire);
 	uint32_t head = atomic_load_explicit(&r->prod_head, memory_order_relaxed);
-	uint32_t tail = atomic_load_explicit(&r->cons_head, memory_order_acquire);
 	int32_t limit = slot_count - CAPTURE_RING_HEADROOM;
 
 	// Signed: tail may have moved past a stale head. That is not a full ring.
-	if ((int32_t)(head - tail) >= limit)
-		return false;
+	if ((int32_t)(head - tail) >= limit) {
+		tail = atomic_load_explicit(&r->cons_head, memory_order_acquire);
+		if ((int32_t)(head - tail) >= limit)
+			return false;
+		atomic_store_explicit(&r->cons_cache, tail, memory_order_release);
+	}
 
 	*pos = atomic_fetch_add_explicit(&r->prod_head, 1, memory_order_relaxed);
 	return true;

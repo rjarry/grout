@@ -67,6 +67,10 @@
 // headroom absorbs this as long as there are no more producers than headroom
 // slots. This avoids a CAS loop which is slow when producers are contending.
 //
+// Producers check against cons_cache, a copy of cons_head next to prod_head.
+// They only access cons_head, which the consumer keeps writing to, when the
+// ring looks full.
+//
 // SCENARIOS
 // =========
 //
@@ -113,6 +117,8 @@
 //               The slot contents are visible before the consumer reads them.
 //   cons_head:  store with release (consumer), load with acquire (producer).
 //               The consumer is done reading before the slot is reused.
+//   cons_cache: store with release, load with acquire (producers). Extends the
+//               cons_head ordering to the producers that did not load it.
 
 #pragma once
 
@@ -178,6 +184,9 @@ struct gr_capture_ring {
 	//
 	// Producer index (multiple workers, atomic fetch-add).
 	alignas(128) _Atomic uint32_t prod_head;
+	// Last value of cons_head seen by producers. On the same cache line as
+	// prod_head on purpose: producers always need both.
+	_Atomic uint32_t cons_cache;
 	// Consumer index (written by the single reader, read by producers).
 	alignas(128) _Atomic uint32_t cons_head;
 };
