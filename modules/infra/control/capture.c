@@ -497,7 +497,13 @@ void capture_process(const struct iface *iface, gr_capture_dir_t direction, stru
 
 	atomic_fetch_add_explicit(&s->bpf_passed, 1, memory_order_relaxed);
 
-	uint32_t pos = atomic_fetch_add_explicit(&ring->prod_head, 1, memory_order_acquire);
+	uint32_t pos;
+	if (!capture_ring_reserve(ring, s->slot_count, &pos)) {
+		atomic_fetch_add_explicit(&s->drops, 1, memory_order_relaxed);
+		// Count each lost packet once, not at every capture point.
+		m->ol_flags |= capture_dynflag;
+		return;
+	}
 	struct gr_capture_slot *slot = &slots[pos & mask];
 	if (vlan_id != 0)
 		pkt_len += sizeof(struct rte_vlan_hdr);
