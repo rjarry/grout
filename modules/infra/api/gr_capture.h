@@ -185,10 +185,13 @@ struct gr_capture_ring {
 	uint32_t snap_len;
 	uint16_t n_ifaces;
 	uint16_t _reserved;
+	// Producer and consumer indexes are 128 bytes apart to stay on separate cache
+	// lines on all platforms. The layout must not depend on build options.
+	//
 	// Producer index (multiple workers, atomic fetch-add).
-	alignas(64) _Atomic uint32_t prod_head;
+	alignas(128) _Atomic uint32_t prod_head;
 	// Consumer index (single reader, not shared with producers).
-	alignas(64) uint32_t cons_head;
+	alignas(128) uint32_t cons_head;
 };
 
 // Return pointer to the interface table (right after the ring header).
