@@ -284,7 +284,7 @@ struct capture_session *capture_session_start(
 	uint32_t slot_count = GR_CAPTURE_SLOT_COUNT_DEFAULT;
 	s->memfd_size = gr_capture_ring_memsize(slot_count, n_ifaces);
 
-	s->memfd = memfd_create("grout-capture", MFD_CLOEXEC);
+	s->memfd = memfd_create("grout-capture", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	if (s->memfd < 0) {
 		LOG(ERR, "memfd_create: %s", strerror(errno));
 		goto err_free;
@@ -294,7 +294,10 @@ struct capture_session *capture_session_start(
 		goto err_close;
 	}
 
-	fcntl(s->memfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
+	if (fcntl(s->memfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
+		LOG(ERR, "fcntl(F_ADD_SEALS): %s", strerror(errno));
+		goto err_close;
+	}
 
 	s->ring = mmap(NULL, s->memfd_size, PROT_READ | PROT_WRITE, MAP_SHARED, s->memfd, 0);
 	if (s->ring == MAP_FAILED) {
