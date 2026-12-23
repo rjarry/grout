@@ -30,7 +30,6 @@ static uint32_t slot_count = 4096;
 static unsigned n_producers; // set from nproc in ring_stress()
 static uint64_t msgs_per_producer = 1000000; // 1M
 static uint32_t payload_size = 98; // simulated packet size (ICMP default)
-static uint32_t batch_size = 32; // slots reserved per atomic op
 
 struct producer_args {
 	struct gr_capture_ring *ring;
@@ -54,39 +53,25 @@ static void *producer_thread(void *arg) {
 	struct gr_capture_slot *slots = gr_capture_ring_slots(ring);
 	uint32_t mask = ring->slot_count - 1;
 
-	for (uint64_t seq = 0; seq < msgs_per_producer;) {
-		uint32_t burst = msgs_per_producer - seq;
-		if (burst > batch_size)
-			burst = batch_size;
+	for (uint64_t seq = 0; seq < msgs_per_producer; seq++) {
+		// If the consumer is behind, old unread data gets overwritten.
+		// The consumer detects this via sequence mismatch and skips ahead.
+		uint32_t pos = atomic_fetch_add_explicit(&ring->prod_head, 1, memory_order_acquire);
+		struct gr_capture_slot *slot = &slots[pos & mask];
 
-		// Batch-reserve: one atomic op per burst.
-		uint32_t base = atomic_fetch_add_explicit(
-			&ring->prod_head, burst, memory_order_relaxed
-		);
+		slot->pkt_len = pa->id;
+		slot->cap_len = (uint32_t)seq;
+		slot->iface_id = (uint16_t)pa->id;
+		slot->direction = GR_CAPTURE_DIR_IN;
+		slot->timestamp_ns = seq;
 
-		// Fill all reserved slots. If the consumer is behind,
-		// old unread data gets overwritten — the consumer
-		// detects this via sequence mismatch and skips ahead.
-		for (uint32_t j = 0; j < burst; j++) {
-			uint32_t pos = base + j;
-			struct gr_capture_slot *slot = &slots[pos & mask];
+		uint64_t sig = ((uint64_t)pa->id << 32) | (uint32_t)seq;
+		memcpy(slot->data, &sig, sizeof(sig));
+		if (payload_size > sizeof(sig))
+			memset(slot->data + sizeof(sig), 0xAB, payload_size - sizeof(sig));
 
-			slot->pkt_len = pa->id;
-			slot->cap_len = (uint32_t)((seq + j) & 0xFFFFFFFF);
-			slot->iface_id = (uint16_t)pa->id;
-			slot->direction = GR_CAPTURE_DIR_IN;
-			slot->timestamp_ns = seq + j;
-
-			uint64_t sig = ((uint64_t)pa->id << 32) | (uint32_t)(seq + j);
-			memcpy(slot->data, &sig, sizeof(sig));
-			if (payload_size > sizeof(sig))
-				memset(slot->data + sizeof(sig), 0xAB, payload_size - sizeof(sig));
-
-			atomic_store_explicit(&slot->sequence, pos + 1, memory_order_release);
-		}
-
-		pa->sent += burst;
-		seq += burst;
+		atomic_store_explicit(&slot->sequence, pos + 1, memory_order_release);
+		pa->sent++;
 	}
 
 	return NULL;
@@ -155,8 +140,6 @@ static void ring_stress(void **) {
 		msgs_per_producer = (uint64_t)atoll(env);
 	if ((env = getenv("CAPTURE_RING_PAYLOAD")) != NULL)
 		payload_size = (uint32_t)atoi(env);
-	if ((env = getenv("CAPTURE_RING_BATCH")) != NULL)
-		batch_size = (uint32_t)atoi(env);
 	if (payload_size > GR_CAPTURE_SLOT_DATA_MAX)
 		payload_size = GR_CAPTURE_SLOT_DATA_MAX;
 
@@ -229,11 +212,10 @@ static void ring_stress(void **) {
 
 	// Print results.
 	fprintf(stderr,
-		"ring stress: %u producers x %lu msgs, %u slots, batch %u\n",
+		"ring stress: %u producers x %lu msgs, %u slots\n",
 		n_producers,
 		msgs_per_producer,
-		slot_count,
-		batch_size);
+		slot_count);
 	fprintf(stderr, "  sent:        %lu\n", total_sent);
 	fprintf(stderr, "  received:    %lu\n", ca.received);
 	fprintf(stderr, "  overwritten: %lu\n", overwritten);

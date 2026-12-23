@@ -24,13 +24,13 @@
 //
 //   index:  0    1    2    3    4    5    6    7
 //          +----+----+----+----+----+----+----+----+
-//   seq:   |s=5 |s=6 |s=7 |s=8 |s=9 |s=10|s=11|s=12|
-//   data:  |pkt |pkt |pkt |pkt |pkt |... |... |... |
+//   seq:   |s=1 |s=2 |s=3 |s=4 |s=5 |s=6 |s=0 |s=0 |
+//   data:  |... |... |pkt |pkt |pkt |pkt |... |... |
 //          +----+----+----+----+----+----+----+----+
 //                     ^                   ^
 //                     |                   |
-//                  cons_head=6        prod_head=10
-//                (reads slot 6)     (claims slot 10)
+//                  cons_head=2        prod_head=6
+//                (reads slot 2)     (claims slot 6)
 //
 // Each slot is 4096 bytes: 32-byte header + up to 4064 bytes of
 // raw Ethernet frame data.
@@ -38,15 +38,15 @@
 // PROTOCOL
 // ========
 //
-// Producer (batch of N packets, one lock xadd per burst):
+// Producer:
 //
-//   1. base = atomic_fetch_add(&prod_head, N, relaxed)
-//      Reserve N consecutive slots with a single atomic op.
+//   1. pos = atomic_fetch_add(&prod_head, 1, acquire)
+//      Reserve one slot.
 //
-//   2. For each slot i in [base, base+N):
+//   2. Fill the slot:
 //      a. Write metadata (pkt_len, iface_id, direction, timestamp)
 //      b. memcpy packet data into slot->data
-//      c. atomic_store(&slot->sequence, i + 1, release)
+//      c. atomic_store(&slot->sequence, pos + 1, release)
 //         Publish: the store-release ensures the consumer sees
 //         all writes before the sequence update.
 //
@@ -105,7 +105,7 @@
 //   This is rare in practice (< 0.1% at extreme overwrite rates)
 //   and acceptable for a best-effort capture ring.
 //
-// Ring full (batch reservation with no space):
+// Ring full:
 //
 //   Producers never block. If the ring is full, reserved slots
 //   overwrite unconsumed data. The consumer detects staleness via
@@ -116,7 +116,7 @@
 // MEMORY ORDERING SUMMARY
 // =======================
 //
-//   prod_head:  fetch_add with relaxed - ordering comes from the
+//   prod_head:  fetch_add with acquire - ordering comes from the
 //               per-slot sequence store-release.
 //   slot->seq:  store with release (producer), load with acquire
 //               (consumer) - ensures all slot writes are visible
