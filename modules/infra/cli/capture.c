@@ -148,11 +148,12 @@ static cmd_status_t capture_dump(struct gr_api_client *c, const struct ec_pnode 
 	struct gr_capture_ring *ring = mmap(
 		NULL, resp.memfd_size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0
 	);
-	close(memfd);
 	if (ring == MAP_FAILED) {
 		errorf("mmap: %s", strerror(errno));
+		close(memfd);
 		goto stop;
 	}
+	close(memfd);
 	if (ring->magic != GR_CAPTURE_RING_MAGIC) {
 		errorf("invalid capture ring magic");
 		munmap(ring, resp.memfd_size);

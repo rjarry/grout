@@ -182,20 +182,23 @@ static int install_bpf_filter(struct capture_session *s, const struct gr_capture
 
 #ifdef RTE_LIB_BPF
 	struct rte_bpf *bpf = NULL;
+	int err;
 	if (prog.bf_len > 0) {
 		struct rte_bpf_prm *prm = rte_bpf_convert(&prog);
 		if (prm == NULL) {
-			LOG(ERR, "rte_bpf_convert: %s", rte_strerror(rte_errno));
+			err = rte_errno;
+			LOG(ERR, "rte_bpf_convert: %s", rte_strerror(err));
 			free(prog.bf_insns);
-			return errno_set(rte_errno);
+			return errno_set(err);
 		}
 
 		bpf = rte_bpf_load(prm);
+		err = rte_errno;
 		rte_free(prm);
 		if (bpf == NULL) {
-			LOG(ERR, "rte_bpf_load: %s", rte_strerror(rte_errno));
+			LOG(ERR, "rte_bpf_load: %s", rte_strerror(err));
 			free(prog.bf_insns);
-			return errno_set(rte_errno);
+			return errno_set(err);
 		}
 
 		struct rte_bpf_jit jit = {.func = NULL};
@@ -236,6 +239,7 @@ struct capture_session *capture_session_start(
 ) {
 	struct iface *iface = NULL;
 	struct capture_session *s;
+	int err;
 
 	if (iface_id != GR_IFACE_ID_UNDEF) {
 		iface = iface_from_id(iface_id);
@@ -286,21 +290,25 @@ struct capture_session *capture_session_start(
 
 	s->memfd = memfd_create("grout-capture", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	if (s->memfd < 0) {
+		err = errno;
 		LOG(ERR, "memfd_create: %s", strerror(errno));
 		goto err_free;
 	}
 	if (ftruncate(s->memfd, s->memfd_size) < 0) {
+		err = errno;
 		LOG(ERR, "ftruncate: %s", strerror(errno));
 		goto err_close;
 	}
 
 	if (fcntl(s->memfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
+		err = errno;
 		LOG(ERR, "fcntl(F_ADD_SEALS): %s", strerror(errno));
 		goto err_close;
 	}
 
 	s->ring = mmap(NULL, s->memfd_size, PROT_READ | PROT_WRITE, MAP_SHARED, s->memfd, 0);
 	if (s->ring == MAP_FAILED) {
+		err = errno;
 		LOG(ERR, "mmap: %s", strerror(errno));
 		s->ring = NULL;
 		goto err_close;
@@ -340,8 +348,10 @@ struct capture_session *capture_session_start(
 	s->slots = gr_capture_ring_slots(s->ring);
 
 	if (filter != NULL && filter->n_instructions > 0) {
-		if (install_bpf_filter(s, filter) < 0)
+		if (install_bpf_filter(s, filter) < 0) {
+			err = errno;
 			goto err_unmap;
+		}
 	}
 
 	static uint16_t capture_seq;
@@ -374,7 +384,7 @@ err_close:
 	close(s->memfd);
 err_free:
 	free(s);
-	return NULL;
+	return errno_set_null(err);
 }
 
 int capture_session_set_filter(uint16_t capture_id, const struct gr_capture_filter *filter) {
