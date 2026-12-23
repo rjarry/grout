@@ -416,6 +416,7 @@ void capture_session_stop(uint16_t capture_id) {
 
 	uint64_t bpf_filtered = atomic_load(&s->bpf_filtered);
 	uint64_t bpf_passed = atomic_load(&s->bpf_passed);
+	uint64_t drops = atomic_load(&s->drops);
 
 	if (s->ring != NULL) {
 		// Signal consumers that the session is gone. Consumers
@@ -430,10 +431,11 @@ void capture_session_stop(uint16_t capture_id) {
 	free(s);
 
 	LOG(INFO,
-	    "capture %u stopped (bpf_passed=%lu bpf_filtered=%lu)",
+	    "capture %u stopped (bpf_passed=%lu bpf_filtered=%lu drops=%lu)",
 	    capture_id,
 	    bpf_passed,
-	    bpf_filtered);
+	    bpf_filtered,
+	    drops);
 }
 
 // Stop any capture started by a client that is going away. Without this, a

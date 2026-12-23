@@ -293,12 +293,13 @@ static void capture_event_print(uint32_t event, const void *obj) {
 		break;
 	}
 
-	printf("capture %s: id=%u iface=%u direction=%hhu packets=%lu\n",
+	printf("capture %s: id=%u iface=%u direction=%hhu packets=%lu drops=%lu\n",
 	       action,
 	       info->capture_id,
 	       info->iface_id,
 	       info->direction,
-	       info->pkt_count);
+	       info->pkt_count,
+	       info->drops);
 }
 static struct cli_event_printer printer = {
 	.name = "capture",
